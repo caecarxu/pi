@@ -12,6 +12,9 @@ import { defineMessages } from "@earendil-works/p4/v1";
 export const messages = defineMessages("things", {
 	en: {
 		notGiven: "You have no access to this here.",
+		// A denied target names nothing: no name, kind or icon of it reaches the page (the hidden-names rule).
+		notAvailable: "Not available",
+		noView: "Nothing here shows this yet.",
 		catchingUp: "This was just updated. Try again in a moment.",
 		tickNotFor: (tick: string, party: string) => `${tick} cannot be given to ${party}.`,
 		// No workspace named: the person may not be present where the thing is linked (decision 96).
@@ -41,5 +44,12 @@ export const messages = defineMessages("things", {
 		pi: "Pi",
 		plainWorkspace: "Workspace",
 		anAgent: "an agent",
+		groupOutsideSubtree: "This group belongs to another workspace: it can be used only there and below it.",
+		guestsNoCells: "Guests get what each kind gives its guests here; their row can't be changed.",
+		managementToNamed:
+			"Managing people and ticks goes to a person, a group or one session's agent, not to all agents.",
+		ownerManageTicks: "An owner's Manage ticks can't be taken away.",
+		notHere: "This is not here.",
+		close: "Close",
 	},
 });

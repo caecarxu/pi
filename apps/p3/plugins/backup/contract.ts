@@ -1,8 +1,8 @@
 // The backup plugin's contracts. Each store (the server's, and one per session) uploads its outbox to a backup target.
 //
 // Who uses which contract:
-// - the owner: `Backups` (whether sessions are backed up by default, and an overview) and `BackupsList` (the sessions
-//   in one state);
+// - the owner: `Backups` (whether sessions are backed up by default, where backups go, and an overview) and
+//   `BackupsList` (the sessions in one state);
 // - a session's worker: `SessionBackup` (whether to back up its store, and where its backup stands).
 //
 // What is stored: a session's row keeps only its state (`BackupState`) and changes only when that state changes.
@@ -12,6 +12,8 @@
 
 import {
 	bool,
+	bytes,
+	int,
 	listOf,
 	lit,
 	method,
@@ -25,10 +27,12 @@ import {
 	type Static,
 	str,
 	union,
+	unknown,
 } from "@earendil-works/p3/v1";
 
 /**
- * Where a store's backup stands. This is what a session's row stores.
+ * Where a store's backup stands. A session's row stores it as `store.ts`'s own frozen copy (`StoredState`), so a change
+ * here (a new reason) also needs a new version there; the type check at the store's door says so.
  * - `synced`: everything is uploaded.
  * - `retrying`: the last upload failed; it is retried by itself.
  * - `paused` (`off`): backup is off. The outbox keeps the commits, so turning it on again uploads only those.
@@ -60,7 +64,13 @@ export const BackupStatus = obj({
 /** What an uploader reports. */
 export type BackupStatus = Static<typeof BackupStatus>;
 
-/** How many sessions are in each state. */
+/** The kind of a state a session's row stores: every `BackupState` kind. */
+export const StateKind = oneOf("synced", "retrying", "paused", "stopped");
+
+/** The kind of a state a session's row stores. */
+export type StateKind = Static<typeof StateKind>;
+
+/** How many sessions are in each state, stored as `store.ts`'s own frozen copy (`StoredCounts`), as `BackupState`. */
 export const Counts = obj({ synced: num(), retrying: num(), paused: num(), stopped: num() });
 
 /** How many sessions are in each state. */
@@ -73,20 +83,31 @@ export const SessionBackupRow = obj({ session: str(), state: BackupState, since:
 export type SessionBackupRow = Static<typeof SessionBackupRow>;
 
 /**
- * The owner's overview: whether sessions are backed up by default, the server store's status (`null` until it first
- * reports), and how many sessions are in each state.
+ * Where backups go, as the owner chose it: a target type (`BackupTargets` in `targets.ts`: `folder`, `radius`, …)
+ * and its settings, of that type's schema.
+ */
+export const TargetChoice = obj({ type: str({ min: 1, max: 100 }), settings: unknown() });
+
+/** Where backups go, as the owner chose it. */
+export type TargetChoice = Static<typeof TargetChoice>;
+
+/**
+ * The owner's overview: whether sessions are backed up by default, where backups go (`null` until chosen), the server
+ * store's status (`null` until it first reports), and how many sessions are in each state.
  *
  * The default applies to every session that has no choice of its own. A session's own choice (on or off) stays when the
  * default changes.
  */
 export const Backups = remote("backup.backups", {
-	version: 1,
+	// Version 2: where backups go (`target`, `setTarget`).
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	// The owners' only: admitted by the things plugin's `admitOwner`.
 	admission: obj({}),
 	state: {
 		defaultEnabled: bool(),
+		target: union([TargetChoice, nul()]),
 		server: union([BackupStatus, nul()]),
 		counts: Counts,
 	},
@@ -95,6 +116,11 @@ export const Backups = remote("backup.backups", {
 		setDefault: method(bool()),
 		/** Sets session `session`'s own choice: on, off, or `null` to follow the default again. */
 		setSession: method(obj({ session: str(), enabled: union([bool(), nul()]) })),
+		/**
+		 * Sets where backups go, or `null` for nowhere. A choice is checked against its target type's settings and opened
+		 * once: one that does not open now is refused with why (the folder not there, the machine not reachable).
+		 */
+		setTarget: method(union([TargetChoice, nul()])),
 	},
 });
 
@@ -104,24 +130,62 @@ export const Backups = remote("backup.backups", {
  */
 export const BackupsList = remote("backup.list", {
 	version: 1,
-	params: { view: str(), state: oneOf("synced", "retrying", "paused", "stopped") },
+	params: { view: str(), state: StateKind },
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: { list: listOf(SessionBackupRow) },
 	methods: { more: method() },
 });
 
+/** At most this much of a slot's body crosses in one `append`. */
+export const CHUNK_BYTES = 1024 * 1024;
+
+/** What creating a slot answered (Chord's `PutBatchResult`). */
+export const PutResult = union([
+	obj({ type: lit("created") }),
+	obj({ type: lit("exists"), to: int(), device: str() }),
+	obj({ type: lit("not_head"), head: int() }),
+	obj({ type: lit("refused"), reason: oneOf("content_mismatch", "next_id_regression", "protocol_too_old") }),
+]);
+
+/** `begin`'s answer: an upload to send the body to, or the slot's result when the target wants no body. */
+export const Begun = union([
+	obj({ kind: lit("upload"), upload: str() }),
+	obj({ kind: lit("result"), result: PutResult }),
+]);
+
+/** `begin`'s answer. */
+export type Begun = Static<typeof Begun>;
+
+/**
+ * Why an upload did not begin, as a `PluginError`'s code (its details hold `{ message }`, what the owner reads): no
+ * target chosen; the target not reachable now (retried by itself); the target unusable until the owner changes it.
+ */
+export const NO_TARGET = "backup.noTarget";
+export const UNREACHABLE = "backup.unreachable";
+export const INVALID_TARGET = "backup.invalidTarget";
+
 /**
  * For a session's worker, about its own session (the session comes from the worker's identity, not from params).
  * `enabled` says whether to back up the store: the session's own choice, else the default. The worker turns the store's
  * outbox on or off to match. `report` tells the server where the backup stands.
+ *
+ * Uploads (version 2): a slot's body streams through the server to the target as it arrives. `begin` opens the target
+ * (checked again at every upload) and asks for the slot: the result when the target wants no body, else an upload;
+ * refused with `NO_TARGET`, `UNREACHABLE` or `INVALID_TARGET`. `append` sends the body's chunks in order, each taken by
+ * the target before it answers; `finish` ends the body and answers the result; `abort` drops the upload. One upload at
+ * a time per session; one a worker stops sending to is dropped.
  */
 export const SessionBackup = remote("backup.session", {
-	version: 1,
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	state: { enabled: bool() },
 	methods: {
 		report: method(obj({ status: BackupStatus })),
+		begin: method(obj({ after: int(), to: int(), archive: opt(bool()) }), Begun),
+		append: method(obj({ upload: str(), bytes: bytes({ max: CHUNK_BYTES }) })),
+		finish: method(obj({ upload: str() }), PutResult),
+		abort: method(obj({ upload: str() })),
 	},
 });
